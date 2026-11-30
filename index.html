@@ -70,7 +70,7 @@
     <!-- Footer -->
     <footer class="bg-white border-t border-slate-200 py-4 px-4 text-center text-xs text-slate-500 flex flex-col sm:flex-row justify-between items-center max-w-7xl mx-auto w-full gap-2">
         <div>
-            This App was built by: <strong>Prinesther Educational Consult 0246645506/0202164699</strong>
+            This App was built by: <strong>Prinesther EduTech 0246645506/0202164699</strong>
         </div>
         <div class="flex flex-wrap items-center justify-center gap-3">
             <span id="cloud-sync-badge" onclick="pullFromCloud(true)" class="cursor-pointer inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition" title="Click to sync with Google Sheets Cloud">
@@ -233,8 +233,6 @@
                         (_, i) => records.slice(i * batchSize, (i + 1) * batchSize)) : [[]])
                     : [records];
 
-                // Send smaller sequential requests so large Excel/CSV imports
-                // do not depend on one very large Apps Script POST.
                 for (let i = 0; i < batches.length; i++) {
                     await fetch(url, {
                         method: 'POST',
@@ -249,8 +247,6 @@
                     });
                 }
 
-                // A no-cors POST has an opaque response. Confirm the records
-                // by reading the cloud database before clearing the retry queue.
                 setCloudBadgeStatus('syncing', 'Verifying ' + tableName + '...');
                 const verifyResponse = await fetch(url + '?verify=' + Date.now(), {
                     method: 'GET',
@@ -278,7 +274,6 @@
 
                 if (!verified) throw new Error('Some records were not found in the cloud after upload.');
 
-                // Remove only the queue entry that was actually verified.
                 const latestQueue = getPendingSyncQueue();
                 if (latestQueue[tableName]) {
                     delete latestQueue[tableName];
@@ -290,8 +285,6 @@
                 }
 
                 setCloudBadgeStatus('synced', tableName + ' Verified in Cloud');
-                // Pull the merged cloud copy so this device also receives
-                // records added by other teachers/devices.
                 await pullFromCloud(false);
                 return true;
             } catch (err) {
@@ -308,7 +301,6 @@
         }
 
         async function pushAllTablesToCloud(showNotification = true) {
-            // Full-device uploads are disabled because they can reintroduce stale data.
             if (showNotification) showToast('Bulk Upload Disabled',
                 'For data safety, use normal save actions. The app synchronises individual tables using cloud-side merging.', true);
             return false;
@@ -328,7 +320,6 @@
                     const pendingQueue = getPendingSyncQueue();
                     let updatedAny = false;
                     Object.keys(TABLE_KEY_MAP).forEach(tableName => {
-                        // Preserve local edits that have not yet been sent to the cloud.
                         if (pendingQueue[tableName]) return;
                         const cloudVal = json.data[tableName];
                         if (cloudVal !== null && cloudVal !== undefined) {
@@ -654,6 +645,7 @@
             document.getElementById('gfCertStudentClass').innerText = activeQuizState.activeStudent.class;
             document.getElementById('gfCertSubject').innerText = activeQuizState.activeStudent.subject;
 
+            const now = Date.now();
             const submissionData = {
                 id: 'ATT-' + Math.random().toString(36).substr(2,6).toUpperCase(),
                 name: activeQuizState.activeStudent.name,
@@ -664,7 +656,8 @@
                 percentage: "N/A",
                 remark: "Results Forwarded",
                 feedback: "Google Form Submission",
-                timestamp: new Date().toLocaleString()
+                timestamp: new Date(now).toLocaleString(),
+                submittedAt: now
             };
 
             const attempts = JSON.parse(localStorage.getItem(DB_KEYS.ATTEMPTS) || '[]');
@@ -771,6 +764,7 @@
             document.getElementById('certRemarkTitle').innerText = remark;
             document.getElementById('certFeedbackDesc').innerText = feedbackDesc;
 
+            const now = Date.now();
             const submissionData = {
                 id: 'ATT-' + Math.random().toString(36).substr(2,6).toUpperCase(),
                 name: activeQuizState.activeStudent.name,
@@ -781,7 +775,8 @@
                 percentage: percentage,
                 remark: remark,
                 feedback: feedbackDesc,
-                timestamp: new Date().toLocaleString()
+                timestamp: new Date(now).toLocaleString(),
+                submittedAt: now
             };
 
             const attempts = JSON.parse(localStorage.getItem(DB_KEYS.ATTEMPTS) || '[]');
@@ -1830,6 +1825,41 @@
             showToast('Submissions Deleted', `${validIndices.length} student submission(s) have been removed.`);
         }
 
+        function getAttemptSortTime(attempt) {
+            if (!attempt) return 0;
+            if (typeof attempt.submittedAt === 'number' && Number.isFinite(attempt.submittedAt)) {
+                return attempt.submittedAt;
+            }
+
+            const raw = String(attempt.timestamp || '').trim();
+            if (!raw) return 0;
+
+            const match = raw.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?$/i);
+            if (match) {
+                let first = parseInt(match[1], 10);
+                let second = parseInt(match[2], 10);
+                const year = parseInt(match[3], 10);
+                let hour = match[4] ? parseInt(match[4], 10) : 0;
+                const minute = match[5] ? parseInt(match[5], 10) : 0;
+                const secondPart = match[6] ? parseInt(match[6], 10) : 0;
+                const meridiem = match[7] ? match[7].toUpperCase() : '';
+
+                if (meridiem === 'PM' && hour < 12) hour += 12;
+                if (meridiem === 'AM' && hour === 12) hour = 0;
+
+                // Handle DD/MM/YYYY when day > 12, otherwise let native parser try first
+                if (first > 12) {
+                    return new Date(year, second - 1, first, hour, minute, secondPart).getTime();
+                }
+                if (second > 12) {
+                    return new Date(year, first - 1, second, hour, minute, secondPart).getTime();
+                }
+            }
+
+            const parsed = Date.parse(raw);
+            return Number.isNaN(parsed) ? 0 : parsed;
+        }
+
         function renderTeacherResults() {
             const container = document.getElementById('teacherResultsTableBody');
             if (!container) return;
@@ -1838,7 +1868,11 @@
 
             const visibleAttempts = attempts
                 .map((attempt, index) => ({ attempt, index }))
-                .filter(item => canManageStudentSubmission(currentUser, item.attempt));
+                .filter(item => canManageStudentSubmission(currentUser, item.attempt))
+                .sort((a, b) => {
+                    const timeDiff = getAttemptSortTime(b.attempt) - getAttemptSortTime(a.attempt);
+                    return timeDiff !== 0 ? timeDiff : a.index - b.index;
+                });
 
             container.innerHTML = "";
             if (visibleAttempts.length === 0) {
