@@ -1,4 +1,4 @@
-const CACHE_NAME = 'happy-home-quiz-v8';
+const CACHE_NAME = 'happy-home-quiz-v9';
 const urlsToCache = [
   './',
   './index.html',
