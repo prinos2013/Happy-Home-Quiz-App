@@ -84,7 +84,7 @@
 
     <!-- JAVASCRIPT APPLICATION LOGIC -->
     <script>
-        const DEFAULT_CLOUD_SYNC_URL = "https://script.google.com/macros/s/AKfycbwiN5ysn2COuVwAQ5ceZC0HopSHqbKnSrqMn_XQtFxasvlN9naEr4lp7U-aFNHcV3ardA/exec"; 
+        const DEFAULT_CLOUD_SYNC_URL = "https://script.google.com/macros/s/AKfycbwiN5ysn2COuVwAQ5ceZC0HopSHqbKnSrqMn_XQtFxasvlN9naEr4lp7U-aFNHcV3ardA/exec";
 
         const DB_KEYS = {
             SETTINGS: 'happyhome_quiz_settings_v20',
@@ -106,6 +106,12 @@
         const HAPPY_CLASSES = ['Basic 1', 'Basic 2', 'Basic 3', 'Basic 4', 'Basic 5', 'Basic 6', 'JHS 1', 'JHS 2', 'JHS 3'];
         const HAPPY_SUBJECTS = ['English Language', 'Mathematics', 'Science', 'R.M.E.', 'Social Studies'];
 
+        // Pagination & Inactivity Settings
+        const RESULTS_PER_PAGE = 20;
+        let currentResultsPage = 1;
+        const STAFF_INACTIVITY_LIMIT_MS = 5 * 60 * 1000; // 5 minutes
+        let staffInactivityTimer = null;
+
         let activeQuizState = {
             isGoogleForm: false,
             formUrl: '',
@@ -122,6 +128,72 @@
         let uploadedSpreadsheetRows = null;
         let uploadedSpreadsheetPreviewText = '';
 
+        // --- HTML & Field Normalization Helpers ---
+        function escapeHTML(str) {
+            return String(str == null ? '' : str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function normalizeClassName(val) {
+            const raw = String(val == null ? '' : val).trim();
+            if (!raw) return '';
+            const compact = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const exact = HAPPY_CLASSES.find(c => c.toLowerCase().replace(/[^a-z0-9]/g, '') === compact);
+            if (exact) return exact;
+
+            const basicMatch = compact.match(/^(?:basic|bs|b|primary|pri|p|class)([1-6])$/);
+            if (basicMatch) return `Basic ${basicMatch[1]}`;
+
+            const jhsMatch = compact.match(/^(?:jhs|jss|juniorhigh|form|f)([1-3])$/);
+            if (jhsMatch) return `JHS ${jhsMatch[1]}`;
+
+            return raw;
+        }
+
+        function normalizeSubjectName(val) {
+            const raw = String(val == null ? '' : val).trim();
+            if (!raw) return '';
+            const compact = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const exact = HAPPY_SUBJECTS.find(s => s.toLowerCase().replace(/[^a-z0-9]/g, '') === compact);
+            if (exact) return exact;
+
+            if (['english', 'eng', 'englishlang', 'englishlanguage'].includes(compact)) return 'English Language';
+            if (['math', 'maths', 'mathematics', 'coremaths'].includes(compact)) return 'Mathematics';
+            if (['sci', 'science', 'integratedscience', 'intscience', 'naturalscience'].includes(compact)) return 'Science';
+            if (['rme', 'religiousandmoraleducation', 'religiousmoral'].includes(compact)) return 'R.M.E.';
+            if (['social', 'socialstudies', 'socstudies'].includes(compact)) return 'Social Studies';
+
+            return raw;
+        }
+
+        // --- 5-Minute Staff Inactivity Auto-Logout ---
+        function clearStaffInactivityTimer() {
+            if (staffInactivityTimer) {
+                clearTimeout(staffInactivityTimer);
+                staffInactivityTimer = null;
+            }
+        }
+
+        function resetStaffInactivityTimer() {
+            clearStaffInactivityTimer();
+            if (!getCurrentUser()) return;
+            staffInactivityTimer = setTimeout(() => {
+                if (getCurrentUser()) {
+                    handleTeacherLogout(true);
+                }
+            }, STAFF_INACTIVITY_LIMIT_MS);
+        }
+
+        ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll', 'click'].forEach(evt => {
+            window.addEventListener(evt, () => {
+                if (getCurrentUser()) resetStaffInactivityTimer();
+            }, { passive: true });
+        });
+
         // --- PWA Installation Logic ---
         let deferredPrompt;
         window.addEventListener('beforeinstallprompt', (e) => {
@@ -134,7 +206,7 @@
         function installPWA() {
             if (deferredPrompt) {
                 deferredPrompt.prompt();
-                deferredPrompt.userChoice.then((choiceResult) => {
+                deferredPrompt.userChoice.then(() => {
                     deferredPrompt = null;
                     const installBtn = document.getElementById('installAppBtn');
                     if (installBtn) installBtn.classList.add('hidden');
@@ -148,11 +220,11 @@
             });
         }
 
-        // --- App Logic ---
+        // --- Cloud Sync Logic ---
         function getCloudSyncUrl() {
             const s = getSettings();
-            return (s.cloudSyncUrl && s.cloudSyncUrl.trim() !== '') 
-                ? s.cloudSyncUrl.trim() 
+            return (s.cloudSyncUrl && s.cloudSyncUrl.trim() !== '')
+                ? s.cloudSyncUrl.trim()
                 : (localStorage.getItem(DB_KEYS.CLOUD_URL) || DEFAULT_CLOUD_SYNC_URL).trim();
         }
 
@@ -389,11 +461,13 @@
             const app = document.getElementById('app');
             const currentUser = getCurrentUser();
             if (viewOverride === 'student' || (!currentUser && viewOverride !== 'teacher')) {
+                clearStaffInactivityTimer();
                 app.innerHTML = getStudentPortalHTML();
                 attachStudentPortalListeners();
             } else {
                 app.innerHTML = getStaffPortalHTML(currentUser);
                 attachStaffPortalListeners();
+                if (currentUser) resetStaffInactivityTimer();
             }
             setCloudBadgeStatus(getCloudSyncUrl() ? 'synced' : 'local', getCloudSyncUrl() ? 'Cloud Synced' : 'Offline Mode');
         }
@@ -407,8 +481,8 @@
                         <div class="flex items-center space-x-3">
                             ${renderLogoHTML('w-10 h-10', 'text-lg')}
                             <div>
-                                <h1 class="font-bold text-sm sm:text-base leading-tight">${s.schoolName}</h1>
-                                <p class="text-[11px] text-purple-200 italic">${s.location}</p>
+                                <h1 class="font-bold text-sm sm:text-base leading-tight">${escapeHTML(s.schoolName)}</h1>
+                                <p class="text-[11px] text-purple-200 italic">${escapeHTML(s.location)}</p>
                             </div>
                         </div>
                         <div class="flex items-center space-x-2">
@@ -470,8 +544,8 @@
                     <!-- Native Result Display -->
                     <div id="resultInterface" class="hidden bg-white p-8 rounded-2xl shadow-lg border-4 border-purple-200 text-center max-w-xl mx-auto space-y-4 relative overflow-hidden">
                         <div>
-                            <h2 class="text-xl sm:text-2xl font-black text-primary uppercase mb-1">${s.schoolName}</h2>
-                            <h3 class="text-lg font-bold text-slate-800 mb-6">${s.location}</h3>
+                            <h2 class="text-xl sm:text-2xl font-black text-primary uppercase mb-1">${escapeHTML(s.schoolName)}</h2>
+                            <h3 class="text-lg font-bold text-slate-800 mb-6">${escapeHTML(s.location)}</h3>
                             
                             <h4 class="text-lg font-bold font-serif mb-3 tracking-widest uppercase text-slate-900">Assessment Report</h4>
                             <h3 id="certStudentName" class="text-4xl sm:text-5xl font-black text-slate-900 mt-2 mb-3">Student Name</h3>
@@ -507,8 +581,8 @@
                     <!-- Google Form Result Display -->
                     <div id="gformResultInterface" class="hidden bg-white p-8 rounded-2xl shadow-lg border-4 border-blue-200 text-center max-w-xl mx-auto space-y-4 relative overflow-hidden">
                         <div>
-                            <h2 class="text-xl sm:text-2xl font-black text-primary uppercase mb-1">${s.schoolName}</h2>
-                            <h3 class="text-lg font-bold text-slate-900 mb-6">${s.location}</h3>
+                            <h2 class="text-xl sm:text-2xl font-black text-primary uppercase mb-1">${escapeHTML(s.schoolName)}</h2>
+                            <h3 class="text-lg font-bold text-slate-900 mb-6">${escapeHTML(s.location)}</h3>
                             
                             <h4 class="text-lg font-bold font-serif mb-3 tracking-widest uppercase text-slate-900">Assessment Report</h4>
                             <h3 id="gfCertStudentName" class="text-4xl sm:text-5xl font-black text-slate-900 mt-2 mb-3">Student Name</h3>
@@ -540,12 +614,16 @@
             document.getElementById('startTestForm').addEventListener('submit', (e) => {
                 e.preventDefault();
                 const name = document.getElementById('studentName').value.trim();
-                const sClass = document.getElementById('studentClass').value;
-                const subject = document.getElementById('studentSubject').value;
+                const sClass = normalizeClassName(document.getElementById('studentClass').value);
+                const subject = normalizeSubjectName(document.getElementById('studentSubject').value);
 
                 const allQuestions = JSON.parse(localStorage.getItem(DB_KEYS.QUESTIONS) || '[]');
                 
-                let gFormEntry = allQuestions.find(q => q.type === 'google_form' && q.class === sClass && q.subject === subject);
+                let gFormEntry = allQuestions.find(q =>
+                    q.type === 'google_form' &&
+                    normalizeClassName(q.class) === sClass &&
+                    normalizeSubjectName(q.subject) === subject
+                );
 
                 if (gFormEntry) {
                     activeQuizState.isGoogleForm = true;
@@ -553,7 +631,11 @@
                     activeQuizState.questions = [gFormEntry]; 
                 } else {
                     activeQuizState.isGoogleForm = false;
-                    let matchingQuestions = allQuestions.filter(q => q.type !== 'google_form' && q.class === sClass && q.subject === subject);
+                    let matchingQuestions = allQuestions.filter(q =>
+                        q.type !== 'google_form' &&
+                        normalizeClassName(q.class) === sClass &&
+                        normalizeSubjectName(q.subject) === subject
+                    );
                     if (matchingQuestions.length === 0) {
                         alert(`No questions available for ${sClass} - ${subject}. Please ask your teacher to add questions to the question bank.`);
                         return;
@@ -607,7 +689,7 @@
             if (activeQuizState.isGoogleForm) {
                 container.innerHTML = `
                     <div class="w-full h-[650px] border border-gray-200 rounded-lg overflow-hidden relative">
-                        <iframe src="${activeQuizState.formUrl}" width="100%" height="100%" frameborder="0" marginheight="0" marginwidth="0">Loading…</iframe>
+                        <iframe src="${escapeHTML(activeQuizState.formUrl)}" width="100%" height="100%" frameborder="0" marginheight="0" marginwidth="0">Loading…</iframe>
                     </div>
                     <div class="p-3 mt-4 bg-blue-50 border border-blue-200 text-blue-900 text-sm rounded-lg shadow-sm">
                         <i class="fas fa-info-circle mr-1"></i> Make sure to hit the <b>Submit</b> button inside the Google Form above BEFORE clicking the "Finish Exam" button below.
@@ -622,14 +704,24 @@
             document.getElementById('gformSubmitBtn').classList.add('hidden');
 
             activeQuizState.questions.forEach((q, index) => {
+                const safeId = escapeHTML(q.id);
+                const opts = [
+                    { letter: 'A', text: q.optA },
+                    { letter: 'B', text: q.optB },
+                    { letter: 'C', text: q.optC },
+                    { letter: 'D', text: q.optD }
+                ].filter(o => String(o.text == null ? '' : o.text).trim() !== '');
+
                 container.innerHTML += `
                     <div class="p-4 bg-gray-50 rounded-lg border space-y-3">
-                        <p class="font-semibold text-gray-800">Q${index + 1}. ${q.text}</p>
+                        <p class="font-semibold text-gray-800">Q${index + 1}. ${escapeHTML(q.text)}</p>
                         <div class="space-y-2 pl-2">
-                            <label class="flex items-center space-x-3 cursor-pointer"><input type="radio" name="q_${q.id}" value="A"> <span>A) ${q.optA}</span></label>
-                            <label class="flex items-center space-x-3 cursor-pointer"><input type="radio" name="q_${q.id}" value="B"> <span>B) ${q.optB}</span></label>
-                            <label class="flex items-center space-x-3 cursor-pointer"><input type="radio" name="q_${q.id}" value="C"> <span>C) ${q.optC}</span></label>
-                            <label class="flex items-center space-x-3 cursor-pointer"><input type="radio" name="q_${q.id}" value="D"> <span>D) ${q.optD}</span></label>
+                            ${opts.map(o => `
+                                <label class="flex items-center space-x-3 cursor-pointer">
+                                    <input type="radio" name="q_${safeId}" value="${o.letter}">
+                                    <span>${o.letter}) ${escapeHTML(o.text)}</span>
+                                </label>
+                            `).join('')}
                         </div>
                     </div>
                 `;
@@ -843,8 +935,8 @@
                         <div class="flex items-center space-x-3">
                             ${renderLogoHTML('w-10 h-10', 'text-lg')}
                             <div>
-                                <h1 class="font-bold text-sm sm:text-base leading-tight">${s.schoolName}</h1>
-                                <p class="text-[11px] text-purple-200 italic">${s.location}</p>
+                                <h1 class="font-bold text-sm sm:text-base leading-tight">${escapeHTML(s.schoolName)}</h1>
+                                <p class="text-[11px] text-purple-200 italic">${escapeHTML(s.location)}</p>
                             </div>
                         </div>
                         <div class="flex items-center space-x-2">
@@ -877,10 +969,10 @@
                     <div id="teacherDashboard" class="${currentUser ? '' : 'hidden'} space-y-6">
                         <div class="flex justify-between items-center bg-white p-4 rounded-xl shadow-sm border">
                             <div>
-                                <h3 id="welcomeStaffText" class="font-bold text-lg text-primary">Welcome ${currentUser ? currentUser.name : 'Staff'} (${currentUser ? currentUser.role.toUpperCase() : ''})</h3>
-                                <p class="text-xs text-gray-500">Manage question banks, view submissions, and configure settings.</p>
+                                <h3 id="welcomeStaffText" class="font-bold text-lg text-primary">Welcome ${currentUser ? escapeHTML(currentUser.name) : 'Staff'} (${currentUser ? escapeHTML(currentUser.role.toUpperCase()) : ''})</h3>
+                                <p class="text-xs text-gray-500">Manage question banks, view submissions, and configure settings. Auto-logout after 5 mins of inactivity.</p>
                             </div>
-                            <button onclick="handleTeacherLogout()" class="px-4 py-2 bg-gray-200 text-gray-700 text-sm font-medium rounded-lg hover:bg-gray-300 transition">Logout</button>
+                            <button onclick="handleTeacherLogout(false)" class="px-4 py-2 bg-gray-200 text-gray-700 text-sm font-medium rounded-lg hover:bg-gray-300 transition">Logout</button>
                         </div>
 
                         <div class="flex flex-wrap gap-2 border-b pb-2">
@@ -908,7 +1000,7 @@
                                 <div class="border-b pb-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
                                     <div>
                                         <h4 class="font-bold text-md text-primary">Upload / Generate Questions</h4>
-                                        <p class="text-xs text-gray-500 mt-1">Upload CSV templates, PDF/Word docs, or copy/paste raw text.</p>
+                                        <p class="text-xs text-gray-500 mt-1">Upload Excel (.xlsx/.xls), CSV templates, or paste raw text.</p>
                                     </div>
                                     <button type="button" onclick="downloadExcelTemplate()" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition flex items-center space-x-1.5">
                                         <i class="fas fa-file-excel"></i><span>Download Empty CSV Template</span>
@@ -1019,12 +1111,12 @@
                             </div>
                         </div>
 
-                        <!-- Tab 2: Student Results (Filtered by Teacher) -->
+                        <!-- Tab 2: Student Results (Paginated, 20 per page) -->
                         <div id="staffTabResults" class="hidden bg-white p-6 rounded-xl shadow-sm border space-y-4">
                             <div class="flex flex-wrap justify-between items-center gap-3 mb-2">
                                 <div>
                                     <h4 class="font-bold text-md text-primary">Student Submissions</h4>
-                                    <p class="text-xs text-gray-500">Teachers can manage submissions for their assigned classes. Administrators can manage all submissions.</p>
+                                    <p class="text-xs text-gray-500">Showing latest submissions first (20 per page). Teachers see assigned classes; Admins see all.</p>
                                 </div>
                                 <div class="flex flex-wrap items-center gap-2">
                                     <button id="deleteSelectedSubmissionsBtn" type="button" onclick="deleteSelectedStudentSubmissions()" disabled class="px-3 py-1.5 bg-red-600 text-white rounded text-xs font-bold shadow hover:bg-red-700 transition disabled:opacity-40 disabled:cursor-not-allowed">
@@ -1053,10 +1145,13 @@
                                         </tr>
                                     </thead>
                                     <tbody id="teacherResultsTableBody" class="text-xs text-slate-600 bg-white">
-                                        <!-- Dynamically generated based on assigned classes -->
+                                        <!-- Dynamically generated -->
                                     </tbody>
                                 </table>
                             </div>
+
+                            <!-- Pagination Controls -->
+                            <div id="teacherResultsPagination" class="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs text-slate-600"></div>
                         </div>
 
                         <!-- Tab 3: Manage Teachers -->
@@ -1115,7 +1210,7 @@
                                     <h4 class="font-bold text-md text-primary mb-2"><i class="fas fa-cloud mr-1"></i>Google Sheets Cloud Sync URL</h4>
                                     <p class="text-xs text-slate-500 mb-3">Paste your deployed Google Apps Script Web App URL below so all devices sync instantly.</p>
                                     <div class="space-y-3">
-                                        <input type="url" id="settingCloudUrl" value="${getCloudSyncUrl()}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full p-2.5 border rounded-lg text-xs font-mono">
+                                        <input type="url" id="settingCloudUrl" value="${escapeHTML(getCloudSyncUrl())}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full p-2.5 border rounded-lg text-xs font-mono">
                                         <div class="flex gap-2">
                                             <button type="button" onclick="saveCloudUrlSetting()" class="flex-1 py-2 bg-indigo-600 text-white rounded-lg text-xs font-bold hover:bg-indigo-700 transition">Save Cloud URL</button>
                                             <button type="button" onclick="pushAllTablesToCloud(true)" class="py-2 px-3 bg-emerald-600 text-white rounded-lg text-xs font-bold hover:bg-emerald-700 transition">Push Data</button>
@@ -1177,6 +1272,7 @@
                     if (user === 'admin' && pass === getSettings().adminPasscode) {
                         const adminObj = { name: 'School Administrator', username: 'admin', pass: getSettings().adminPasscode, role: 'admin', assignedClasses: ['All Classes'] };
                         localStorage.setItem(DB_KEYS.CURRENT_USER, JSON.stringify(adminObj));
+                        currentResultsPage = 1;
                         showToast('Login Successful', 'Welcome Super Admin');
                         renderApp('teacher');
                         return;
@@ -1186,6 +1282,7 @@
                     const found = teachers.find(t => t.username === user && t.pass === pass);
                     if (found) {
                         localStorage.setItem(DB_KEYS.CURRENT_USER, JSON.stringify(found));
+                        currentResultsPage = 1;
                         showToast('Login Successful', `Welcome, ${found.name}`);
                         renderApp('teacher');
                     } else {
@@ -1200,15 +1297,15 @@
                     e.preventDefault();
                     const newQ = {
                         id: generateID(),
-                        class: document.getElementById('qClass').value,
-                        subject: document.getElementById('qSubject').value,
-                        text: document.getElementById('qText').value,
-                        optA: document.getElementById('optA').value,
-                        optB: document.getElementById('optB').value,
-                        optC: document.getElementById('optC').value,
-                        optD: document.getElementById('optD').value,
+                        class: normalizeClassName(document.getElementById('qClass').value),
+                        subject: normalizeSubjectName(document.getElementById('qSubject').value),
+                        text: document.getElementById('qText').value.trim(),
+                        optA: document.getElementById('optA').value.trim(),
+                        optB: document.getElementById('optB').value.trim(),
+                        optC: document.getElementById('optC').value.trim(),
+                        optD: document.getElementById('optD').value.trim(),
                         correct: document.getElementById('qCorrect').value,
-                        timer: parseInt(document.getElementById('testTimerMinutes').value) || 10
+                        timer: parseInt(document.getElementById('testTimerMinutes').value, 10) || 10
                     };
 
                     const questions = JSON.parse(localStorage.getItem(DB_KEYS.QUESTIONS) || '[]');
@@ -1227,13 +1324,13 @@
                     const newQ = {
                         id: generateID(),
                         type: 'google_form',
-                        class: document.getElementById('gClass').value,
-                        subject: document.getElementById('gSubject').value,
+                        class: normalizeClassName(document.getElementById('gClass').value),
+                        subject: normalizeSubjectName(document.getElementById('gSubject').value),
                         url: document.getElementById('gUrl').value.trim(),
-                        timer: parseInt(document.getElementById('gTimer').value) || 10
+                        timer: parseInt(document.getElementById('gTimer').value, 10) || 10
                     };
                     const questions = JSON.parse(localStorage.getItem(DB_KEYS.QUESTIONS) || '[]');
-                    const filtered = questions.filter(q => !(q.type === 'google_form' && q.class === newQ.class && q.subject === newQ.subject));
+                    const filtered = questions.filter(q => !(q.type === 'google_form' && normalizeClassName(q.class) === newQ.class && normalizeSubjectName(q.subject) === newQ.subject));
                     filtered.push(newQ);
                     saveTableAndSync('QUESTIONS', filtered);
                     showToast("Success", "Google Form Linked Successfully!");
@@ -1327,9 +1424,14 @@
             renderTeacherResults(); 
         }
 
-        function handleTeacherLogout() {
+        function handleTeacherLogout(dueToInactivity = false) {
+            clearStaffInactivityTimer();
             localStorage.removeItem(DB_KEYS.CURRENT_USER);
+            currentResultsPage = 1;
             renderApp('teacher');
+            if (dueToInactivity) {
+                showToast('Session Expired', 'You were logged out after 5 minutes of inactivity.', true);
+            }
         }
 
         function switchStaffTab(tab) {
@@ -1346,6 +1448,7 @@
             if (targetBtn) targetBtn.className = "px-3 py-2 text-xs sm:text-sm font-semibold bg-primary text-white rounded-lg transition";
         }
 
+        // --- Improved Excel / CSV Importer ---
         function findHeaderIndex(headers, aliases, fallbackIndex) {
             for (const alias of aliases) {
                 const index = headers.indexOf(alias);
@@ -1355,61 +1458,69 @@
             return extendedIndex >= 0 ? extendedIndex : fallbackIndex;
         }
 
-        function getSpreadsheetColumnMap(headerRow) {
-            const headers = headerRow.map(h => String(h == null ? '' : h).trim().toLowerCase().replace(/[^a-z0-9]/g, ''));
-            const hasQuestionHeader = headers.some(h => ['question', 'questions', 'questiontext', 'item', 'itemtext'].includes(h));
-            if (!hasQuestionHeader) {
-                return {
-                    hasHeader: false,
-                    classIndex: 0, subjectIndex: 1, questionIndex: 2,
-                    optionAIndex: 3, optionBIndex: 4, optionCIndex: 5, optionDIndex: 6,
-                    correctIndex: 7, timerIndex: 8
-                };
+        function detectSpreadsheetHeader(rows) {
+            const maxScan = Math.min(rows.length, 10);
+            for (let r = 0; r < maxScan; r++) {
+                const headers = rows[r].map(h => String(h == null ? '' : h).trim().toLowerCase().replace(/[^a-z0-9]/g, ''));
+                const hasQuestionHeader = headers.some(h => ['question', 'questions', 'questiontext', 'item', 'itemtext'].includes(h));
+                if (hasQuestionHeader) {
+                    return {
+                        hasHeader: true,
+                        headerRowIndex: r,
+                        classIndex: findHeaderIndex(headers, ['class', 'classname', 'targetclass', 'classgroup', 'grade', 'level'], -1),
+                        subjectIndex: findHeaderIndex(headers, ['subject', 'subjectname'], -1),
+                        questionIndex: findHeaderIndex(headers, ['question', 'questions', 'questiontext', 'item', 'itemtext'], -1),
+                        optionAIndex: findHeaderIndex(headers, ['optiona', 'choicea', 'answera', 'option1', 'choice1', 'a'], -1),
+                        optionBIndex: findHeaderIndex(headers, ['optionb', 'choiceb', 'answerb', 'option2', 'choice2', 'b'], -1),
+                        optionCIndex: findHeaderIndex(headers, ['optionc', 'choicec', 'answerc', 'option3', 'choice3', 'c'], -1),
+                        optionDIndex: findHeaderIndex(headers, ['optiond', 'choiced', 'answerd', 'option4', 'choice4', 'd'], -1),
+                        correctIndex: findHeaderIndex(headers, ['correctanswer', 'answerkey', 'correctoption', 'correct', 'answer', 'key'], -1),
+                        timerIndex: findHeaderIndex(headers, ['timerminutes', 'timer', 'duration', 'timelimit'], -1)
+                    };
+                }
             }
-
             return {
-                hasHeader: true,
-                classIndex: findHeaderIndex(headers, ['class', 'classname', 'targetclass', 'classgroup', 'grade', 'level'], -1),
-                subjectIndex: findHeaderIndex(headers, ['subject', 'subjectname'], -1),
-                questionIndex: findHeaderIndex(headers, ['question', 'questions', 'questiontext', 'item', 'itemtext'], -1),
-                optionAIndex: findHeaderIndex(headers, ['optiona', 'choicea', 'answera', 'option1', 'choice1', 'a'], -1),
-                optionBIndex: findHeaderIndex(headers, ['optionb', 'choiceb', 'answerb', 'option2', 'choice2', 'b'], -1),
-                optionCIndex: findHeaderIndex(headers, ['optionc', 'choicec', 'answerc', 'option3', 'choice3', 'c'], -1),
-                optionDIndex: findHeaderIndex(headers, ['optiond', 'choiced', 'answerd', 'option4', 'choice4', 'd'], -1),
-                correctIndex: findHeaderIndex(headers, ['correctanswer', 'answerkey', 'correctoption', 'correct', 'answer', 'key'], -1),
-                timerIndex: findHeaderIndex(headers, ['timerminutes', 'timer', 'duration', 'timelimit'], -1)
+                hasHeader: false,
+                headerRowIndex: -1,
+                classIndex: 0, subjectIndex: 1, questionIndex: 2,
+                optionAIndex: 3, optionBIndex: 4, optionCIndex: 5, optionDIndex: 6,
+                correctIndex: 7, timerIndex: 8
             };
         }
 
-        function makeQuestionFromSpreadsheetRow(row, columnMap, rowNumber) {
+        function makeQuestionFromSpreadsheetRow(row, columnMap) {
             const cell = index => index >= 0 && index < row.length ? String(row[index] == null ? '' : row[index]).trim() : '';
-            const fallbackClass = document.getElementById('qClass').value;
-            const fallbackSubject = document.getElementById('qSubject').value;
+            const fallbackClass = normalizeClassName(document.getElementById('qClass').value);
+            const fallbackSubject = normalizeSubjectName(document.getElementById('qSubject').value);
             const options = [
                 cell(columnMap.optionAIndex), cell(columnMap.optionBIndex),
                 cell(columnMap.optionCIndex), cell(columnMap.optionDIndex)
             ];
             const questionText = cell(columnMap.questionIndex);
             const correctValue = cell(columnMap.correctIndex);
-            
-            const rawCorrectMatch = String(correctValue).trim().toUpperCase().replace(/[^A-D]/g, '').charAt(0);
-            const correctLetter = rawCorrectMatch || 'A'; 
+            const correctLetter = normalizeCorrectAnswer(correctValue, options);
 
-            if (!questionText || options.some(option => !option)) {
-                return {
-                    question: null,
-                    reason: !questionText ? 'question text missing' : 'one or more options missing'
-                };
+            if (!questionText) {
+                return { question: null, reason: 'question text missing' };
+            }
+            if (!options[0] || !options[1]) {
+                return { question: null, reason: 'Option A or Option B missing' };
+            }
+            if (!correctLetter) {
+                return { question: null, reason: `unrecognized correct answer "${correctValue}"` };
             }
 
             const timerValue = parseInt(cell(columnMap.timerIndex), 10);
             return {
                 question: {
                     id: generateID(),
-                    class: cell(columnMap.classIndex) || fallbackClass,
-                    subject: cell(columnMap.subjectIndex) || fallbackSubject,
+                    class: normalizeClassName(cell(columnMap.classIndex)) || fallbackClass,
+                    subject: normalizeSubjectName(cell(columnMap.subjectIndex)) || fallbackSubject,
                     text: questionText,
-                    optA: options[0], optB: options[1], optC: options[2], optD: options[3],
+                    optA: options[0],
+                    optB: options[1],
+                    optC: options[2],
+                    optD: options[3],
                     correct: correctLetter,
                     timer: Number.isFinite(timerValue) && timerValue > 0
                         ? timerValue
@@ -1445,7 +1556,7 @@
                         });
                         uploadedSpreadsheetPreviewText = XLSX.utils.sheet_to_csv(worksheet);
                         textarea.value = uploadedSpreadsheetPreviewText;
-                        alert(`Excel file ${file.name} loaded successfully. Review the preview, then click 'Auto-Generate Questions'.`);
+                        alert(`Excel file ${file.name} loaded successfully (${uploadedSpreadsheetRows.length} rows). Click 'Auto-Generate Questions'.`);
                     } catch (error) {
                         uploadedSpreadsheetRows = null;
                         uploadedSpreadsheetPreviewText = '';
@@ -1513,8 +1624,8 @@
             if (!question || question.type === 'google_form') return '';
             const clean = value => String(value == null ? '' : value).trim().toLowerCase().replace(/\s+/g, ' ');
             return JSON.stringify([
-                clean(question.class),
-                clean(question.subject),
+                clean(normalizeClassName(question.class)),
+                clean(normalizeSubjectName(question.subject)),
                 clean(question.text)
             ]);
         }
@@ -1536,21 +1647,22 @@
                 ? uploadedSpreadsheetRows
                 : parseDelimitedRows(rawText);
 
-            const firstRowMap = rows.length ? getSpreadsheetColumnMap(rows[0]) : null;
-            const isTabular = rows.some(row => row.length >= 8) || (firstRowMap && firstRowMap.hasHeader);
+            const columnMap = rows.length ? detectSpreadsheetHeader(rows) : null;
+            const isTabular = rows.some(row => row.length >= 6) || (columnMap && columnMap.hasHeader);
 
             if (isTabular && rows.length) {
-                const columnMap = firstRowMap;
-                const dataRows = columnMap.hasHeader ? rows.slice(1) : rows;
+                const startRow = columnMap.hasHeader ? columnMap.headerRowIndex + 1 : 0;
+                const dataRows = rows.slice(startRow);
                 dataRows.forEach((row, index) => {
                     if (!row.some(value => String(value == null ? '' : value).trim() !== '')) return;
-                    const result = makeQuestionFromSpreadsheetRow(row, columnMap, index + (columnMap.hasHeader ? 2 : 1));
+                    const excelRowNum = startRow + index + 1;
+                    const result = makeQuestionFromSpreadsheetRow(row, columnMap);
                     if (result.question) {
                         importedQuestions.push(result.question);
                         parsedCount++;
                     } else {
                         skippedCount++;
-                        if (skipReasons.length < 4) skipReasons.push(`Row ${index + (columnMap.hasHeader ? 2 : 1)}: ${result.reason}`);
+                        if (skipReasons.length < 5) skipReasons.push(`Row ${excelRowNum}: ${result.reason}`);
                     }
                 });
             } else {
@@ -1561,12 +1673,12 @@
 
                 const saveCurrentTextQuestion = () => {
                     if (!currentQuestion || currentOptions.length < 2) return;
-                    const options = [currentOptions[0], currentOptions[1], currentOptions[2] || 'Option C', currentOptions[3] || 'Option D'];
-                    const normalized = String(correctOption).trim().toUpperCase().replace(/[^A-D]/g, '').charAt(0) || 'A';
+                    const options = [currentOptions[0], currentOptions[1], currentOptions[2] || '', currentOptions[3] || ''];
+                    const normalized = normalizeCorrectAnswer(correctOption, options) || 'A';
                     importedQuestions.push({
                         id: generateID(),
-                        class: document.getElementById('qClass').value,
-                        subject: document.getElementById('qSubject').value,
+                        class: normalizeClassName(document.getElementById('qClass').value),
+                        subject: normalizeSubjectName(document.getElementById('qSubject').value),
                         text: currentQuestion,
                         optA: options[0], optB: options[1], optC: options[2], optD: options[3],
                         correct: normalized,
@@ -1602,8 +1714,8 @@
             }
 
             if (parsedCount === 0) {
-                const detail = skipReasons.length ? ` ${skipReasons.join('; ')}` : '';
-                alert(`No questions were imported. Check that each row has a question, four options, and a recognizable correct answer (A-D, 1-4, or the exact option text).${detail}`);
+                const detail = skipReasons.length ? `\n${skipReasons.join('\n')}` : '';
+                alert(`No questions were imported. Check that each row has a question, options, and a valid correct answer (A-D, 1-4, or exact option text).${detail}`);
                 return;
             }
 
@@ -1640,7 +1752,7 @@
                 <div class="flex flex-wrap items-center justify-between gap-2 p-2 bg-slate-100 border rounded">
                     <label class="flex items-center gap-2 text-xs font-semibold text-slate-700">
                         <input id="selectAllQuestions" type="checkbox" onchange="toggleAllQuestions(this.checked)" class="w-4 h-4 accent-purple-700">
-                        Select All Questions
+                        Select All Questions (${questions.length})
                     </label>
                     <button id="deleteSelectedQuestionsBtn" type="button" onclick="deleteSelectedQuestions()" disabled
                         class="px-3 py-1.5 bg-red-600 text-white rounded text-xs font-bold hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed">
@@ -1651,8 +1763,8 @@
 
             questions.forEach((q, index) => {
                 const description = q.type === 'google_form'
-                    ? `<b class="text-blue-900">[${q.class} - ${q.subject}]</b> Google Form Embedded (${q.timer} mins)`
-                    : `<b>[${q.class} - ${q.subject}]</b> ${String(q.text || '').substring(0, 50)}... (Correct: ${q.correct || '—'})`;
+                    ? `<b class="text-blue-900">[${escapeHTML(q.class)} - ${escapeHTML(q.subject)}]</b> Google Form Embedded (${q.timer} mins)`
+                    : `<b>[${escapeHTML(q.class)} - ${escapeHTML(q.subject)}]</b> ${escapeHTML(String(q.text || '').substring(0, 50))}... (Correct: ${escapeHTML(q.correct || '—')})`;
                 const rowClass = q.type === 'google_form'
                     ? 'bg-blue-50 border-blue-200'
                     : 'bg-gray-50 border';
@@ -1740,6 +1852,7 @@
             showToast('Questions Deleted', `${count} question${count === 1 ? '' : 's'} removed from the question bank.`);
         }
 
+        // --- Student Submissions & Pagination ---
         function canManageStudentSubmission(user, attempt) {
             if (!user || !attempt) return false;
             if (user.role === 'admin') return true;
@@ -1847,7 +1960,6 @@
                 if (meridiem === 'PM' && hour < 12) hour += 12;
                 if (meridiem === 'AM' && hour === 12) hour = 0;
 
-                // Handle DD/MM/YYYY when day > 12, otherwise let native parser try first
                 if (first > 12) {
                     return new Date(year, second - 1, first, hour, minute, secondPart).getTime();
                 }
@@ -1860,8 +1972,14 @@
             return Number.isNaN(parsed) ? 0 : parsed;
         }
 
+        function changeResultsPage(newPage) {
+            currentResultsPage = newPage;
+            renderTeacherResults();
+        }
+
         function renderTeacherResults() {
             const container = document.getElementById('teacherResultsTableBody');
+            const paginationContainer = document.getElementById('teacherResultsPagination');
             if (!container) return;
             const attempts = JSON.parse(localStorage.getItem(DB_KEYS.ATTEMPTS) || '[]');
             const currentUser = getCurrentUser();
@@ -1877,11 +1995,21 @@
             container.innerHTML = "";
             if (visibleAttempts.length === 0) {
                 container.innerHTML = `<tr><td colspan="8" class="p-4 text-center text-gray-400">No submissions found for your assigned classes.</td></tr>`;
+                if (paginationContainer) paginationContainer.innerHTML = "";
                 updateStudentSubmissionSelectionUI();
                 return;
             }
 
-            visibleAttempts.forEach(({ attempt: a, index }) => {
+            const totalItems = visibleAttempts.length;
+            const totalPages = Math.max(1, Math.ceil(totalItems / RESULTS_PER_PAGE));
+            if (currentResultsPage > totalPages) currentResultsPage = totalPages;
+            if (currentResultsPage < 1) currentResultsPage = 1;
+
+            const startIdx = (currentResultsPage - 1) * RESULTS_PER_PAGE;
+            const endIdx = Math.min(startIdx + RESULTS_PER_PAGE, totalItems);
+            const pageAttempts = visibleAttempts.slice(startIdx, endIdx);
+
+            pageAttempts.forEach(({ attempt: a, index }) => {
                 let remarkColor = "text-green-600";
                 if (a.remark === "Needs Improvement") remarkColor = "text-red-600";
                 if (a.remark === "Satisfactory") remarkColor = "text-amber-600";
@@ -1891,17 +2019,35 @@
 
                 container.innerHTML += `
                     <tr class="border-b hover:bg-slate-50 transition">
-                        <td class="p-2 border text-center"><input type="checkbox" class="student-submission-checkbox w-4 h-4 accent-purple-700" value="${index}" aria-label="Select submission for ${String(a.name || 'student').replace(/&/g, '&amp;').replace(/"/g, '&quot;') }" onchange="updateStudentSubmissionSelectionUI()"></td>
-                        <td class="p-2 border whitespace-nowrap">${dateText}</td>
-                        <td class="p-2 border font-bold text-primary">${a.name || '—'}</td>
-                        <td class="p-2 border">${a.class || '—'}</td>
-                        <td class="p-2 border">${a.subject || '—'}</td>
-                        <td class="p-2 border font-bold">${scoreText}</td>
-                        <td class="p-2 border font-bold ${remarkColor}">${a.remark || '—'}</td>
+                        <td class="p-2 border text-center"><input type="checkbox" class="student-submission-checkbox w-4 h-4 accent-purple-700" value="${index}" aria-label="Select submission for ${escapeHTML(a.name || 'student')}" onchange="updateStudentSubmissionSelectionUI()"></td>
+                        <td class="p-2 border whitespace-nowrap">${escapeHTML(dateText)}</td>
+                        <td class="p-2 border font-bold text-primary">${escapeHTML(a.name || '—')}</td>
+                        <td class="p-2 border">${escapeHTML(a.class || '—')}</td>
+                        <td class="p-2 border">${escapeHTML(a.subject || '—')}</td>
+                        <td class="p-2 border font-bold">${escapeHTML(scoreText)}</td>
+                        <td class="p-2 border font-bold ${remarkColor}">${escapeHTML(a.remark || '—')}</td>
                         <td class="p-2 border text-center"><button type="button" onclick="deleteStudentSubmission(${index})" class="px-2 py-1 text-red-600 hover:bg-red-50 rounded font-semibold" title="Delete this submission"><i class="fas fa-trash-alt mr-1"></i>Delete</button></td>
                     </tr>
                 `;
             });
+
+            if (paginationContainer) {
+                paginationContainer.innerHTML = `
+                    <div>Showing <b>${startIdx + 1}–${endIdx}</b> of <b>${totalItems}</b> submissions</div>
+                    <div class="flex items-center gap-2">
+                        <button type="button" onclick="changeResultsPage(${currentResultsPage - 1})" ${currentResultsPage <= 1 ? 'disabled' : ''}
+                            class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-semibold disabled:opacity-40 disabled:cursor-not-allowed transition">
+                            <i class="fas fa-chevron-left mr-1"></i> Previous
+                        </button>
+                        <span class="font-semibold text-slate-700">Page ${currentResultsPage} of ${totalPages}</span>
+                        <button type="button" onclick="changeResultsPage(${currentResultsPage + 1})" ${currentResultsPage >= totalPages ? 'disabled' : ''}
+                            class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-semibold disabled:opacity-40 disabled:cursor-not-allowed transition">
+                            Next <i class="fas fa-chevron-right ml-1"></i>
+                        </button>
+                    </div>
+                `;
+            }
+
             updateStudentSubmissionSelectionUI();
         }
 
@@ -1915,8 +2061,8 @@
                 const classesStr = t.assignedClasses ? t.assignedClasses.join(', ') : 'All Classes';
                 container.innerHTML += `
                     <div class="flex justify-between items-center p-2.5 bg-gray-50 border rounded text-xs">
-                        <div><b>${t.name}</b> (${t.username}) - Assigned Classes: <span class="text-indigo-600 font-bold">${classesStr}</span> - <span class="uppercase text-purple-600 font-semibold">${t.role}</span></div>
-                        ${currentUser && currentUser.role === 'admin' ? `<button onclick="deleteTeacher('${t.id}')" class="text-red-500 font-bold px-2 py-1 hover:bg-red-50 rounded">Remove</button>` : ''}
+                        <div><b>${escapeHTML(t.name)}</b> (${escapeHTML(t.username)}) - Assigned Classes: <span class="text-indigo-600 font-bold">${escapeHTML(classesStr)}</span> - <span class="uppercase text-purple-600 font-semibold">${escapeHTML(t.role)}</span></div>
+                        ${currentUser && currentUser.role === 'admin' ? `<button onclick="deleteTeacher('${String(t.id).replace(/'/g, "\\\\'")}')" class="text-red-500 font-bold px-2 py-1 hover:bg-red-50 rounded">Remove</button>` : ''}
                     </div>
                 `;
             });
