@@ -84,7 +84,8 @@
 
     <!-- JAVASCRIPT APPLICATION LOGIC -->
     <script>
-        const DEFAULT_CLOUD_SYNC_URL = "https://script.google.com/macros/s/AKfycbwSEQ8xwVx6j7M9uH4ExAripj86GVLV3Xt8MiRYKkooFDjgxW9QREinh3HQmb9egejm/exec";
+        // Replace with your new "Happy Home Quiz App Database" Web App URL if not already set
+        const DEFAULT_CLOUD_SYNC_URL = "https://script.google.com/macros/s/AKfycbwiN5ysn2COuVwAQ5ceZC0HopSHqbKnSrqMn_XQtFxasvlN9naEr4lp7U-aFNHcV3ardA/exec";
 
         const DB_KEYS = {
             SETTINGS: 'happyhome_quiz_settings_v20',
@@ -109,6 +110,8 @@
         // Pagination & Inactivity Settings
         const RESULTS_PER_PAGE = 20;
         let currentResultsPage = 1;
+        const QUESTIONS_PER_PAGE = 20;
+        let currentQuestionsPage = 1;
         const STAFF_INACTIVITY_LIMIT_MS = 5 * 60 * 1000; // 5 minutes
         let staffInactivityTimer = null;
 
@@ -684,7 +687,7 @@
 
         function renderExamQuestions() {
             const container = document.getElementById('questionContainer');
-            container.innerHTML = "";
+            if (!container) return;
             
             if (activeQuizState.isGoogleForm) {
                 container.innerHTML = `
@@ -703,7 +706,7 @@
             document.getElementById('nativeSubmitBtn').classList.remove('hidden');
             document.getElementById('gformSubmitBtn').classList.add('hidden');
 
-            activeQuizState.questions.forEach((q, index) => {
+            const htmlParts = activeQuizState.questions.map((q, index) => {
                 const safeId = escapeHTML(q.id);
                 const opts = [
                     { letter: 'A', text: q.optA },
@@ -712,7 +715,7 @@
                     { letter: 'D', text: q.optD }
                 ].filter(o => String(o.text == null ? '' : o.text).trim() !== '');
 
-                container.innerHTML += `
+                return `
                     <div class="p-4 bg-gray-50 rounded-lg border space-y-3">
                         <p class="font-semibold text-gray-800">Q${index + 1}. ${escapeHTML(q.text)}</p>
                         <div class="space-y-2 pl-2">
@@ -726,6 +729,7 @@
                     </div>
                 `;
             });
+            container.innerHTML = htmlParts.join('');
         }
 
         function finishGoogleFormExam() {
@@ -1107,7 +1111,7 @@
 
                             <div class="pt-4 border-t mt-4">
                                 <h5 class="font-semibold text-sm text-gray-700 mb-2">Existing Question Bank Items</h5>
-                                <div id="questionListContainer" class="space-y-2 max-h-60 overflow-y-auto"></div>
+                                <div id="questionListContainer" class="space-y-2 max-h-96 overflow-y-auto"></div>
                             </div>
                         </div>
 
@@ -1273,6 +1277,7 @@
                         const adminObj = { name: 'School Administrator', username: 'admin', pass: getSettings().adminPasscode, role: 'admin', assignedClasses: ['All Classes'] };
                         localStorage.setItem(DB_KEYS.CURRENT_USER, JSON.stringify(adminObj));
                         currentResultsPage = 1;
+                        currentQuestionsPage = 1;
                         showToast('Login Successful', 'Welcome Super Admin');
                         renderApp('teacher');
                         return;
@@ -1283,6 +1288,7 @@
                     if (found) {
                         localStorage.setItem(DB_KEYS.CURRENT_USER, JSON.stringify(found));
                         currentResultsPage = 1;
+                        currentQuestionsPage = 1;
                         showToast('Login Successful', `Welcome, ${found.name}`);
                         renderApp('teacher');
                     } else {
@@ -1419,15 +1425,17 @@
                 });
             }
 
-            renderQuestionList();
-            renderTeacherList();
-            renderTeacherResults(); 
+            // Only render the active default tab when actually logged in
+            if (getCurrentUser()) {
+                renderQuestionList();
+            }
         }
 
         function handleTeacherLogout(dueToInactivity = false) {
             clearStaffInactivityTimer();
             localStorage.removeItem(DB_KEYS.CURRENT_USER);
             currentResultsPage = 1;
+            currentQuestionsPage = 1;
             renderApp('teacher');
             if (dueToInactivity) {
                 showToast('Session Expired', 'You were logged out after 5 minutes of inactivity.', true);
@@ -1446,6 +1454,11 @@
             const targetBtn = document.getElementById(`tab${tab.charAt(0).toUpperCase()}Btn`);
             if (targetEl) targetEl.classList.remove('hidden');
             if (targetBtn) targetBtn.className = "px-3 py-2 text-xs sm:text-sm font-semibold bg-primary text-white rounded-lg transition";
+
+            // Lazy-render each tab only when opened
+            if (tab === 'questions') renderQuestionList();
+            if (tab === 'results') renderTeacherResults();
+            if (tab === 'teachers') renderTeacherList();
         }
 
         // --- Improved Excel / CSV Importer ---
@@ -1738,37 +1751,53 @@
             uploadedSpreadsheetPreviewText = '';
         }
 
+        // --- Paginated Question Bank Renderer (Fast Single-Pass DOM Update) ---
+        function changeQuestionsPage(newPage) {
+            currentQuestionsPage = newPage;
+            renderQuestionList();
+        }
+
         function renderQuestionList() {
             const container = document.getElementById('questionListContainer');
             if (!container) return;
             const questions = JSON.parse(localStorage.getItem(DB_KEYS.QUESTIONS) || '[]');
-            container.innerHTML = "";
             if (questions.length === 0) {
                 container.innerHTML = `<p class="text-xs text-gray-400">No questions available.</p>`;
                 return;
             }
 
-            container.innerHTML = `
+            const totalItems = questions.length;
+            const totalPages = Math.max(1, Math.ceil(totalItems / QUESTIONS_PER_PAGE));
+            if (currentQuestionsPage > totalPages) currentQuestionsPage = totalPages;
+            if (currentQuestionsPage < 1) currentQuestionsPage = 1;
+
+            const startIdx = (currentQuestionsPage - 1) * QUESTIONS_PER_PAGE;
+            const endIdx = Math.min(startIdx + QUESTIONS_PER_PAGE, totalItems);
+            const pageQuestions = questions.slice(startIdx, endIdx);
+
+            const htmlParts = [`
                 <div class="flex flex-wrap items-center justify-between gap-2 p-2 bg-slate-100 border rounded">
                     <label class="flex items-center gap-2 text-xs font-semibold text-slate-700">
                         <input id="selectAllQuestions" type="checkbox" onchange="toggleAllQuestions(this.checked)" class="w-4 h-4 accent-purple-700">
-                        Select All Questions (${questions.length})
+                        Select Page (${startIdx + 1}–${endIdx} of ${totalItems})
                     </label>
                     <button id="deleteSelectedQuestionsBtn" type="button" onclick="deleteSelectedQuestions()" disabled
                         class="px-3 py-1.5 bg-red-600 text-white rounded text-xs font-bold hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed">
                         <i class="fas fa-trash-alt mr-1"></i> Delete Selected (0)
                     </button>
                 </div>
-            `;
+            `];
 
-            questions.forEach((q, index) => {
+            pageQuestions.forEach((q, offset) => {
+                const index = startIdx + offset;
                 const description = q.type === 'google_form'
                     ? `<b class="text-blue-900">[${escapeHTML(q.class)} - ${escapeHTML(q.subject)}]</b> Google Form Embedded (${q.timer} mins)`
                     : `<b>[${escapeHTML(q.class)} - ${escapeHTML(q.subject)}]</b> ${escapeHTML(String(q.text || '').substring(0, 50))}... (Correct: ${escapeHTML(q.correct || '—')})`;
                 const rowClass = q.type === 'google_form'
                     ? 'bg-blue-50 border-blue-200'
                     : 'bg-gray-50 border';
-                container.innerHTML += `
+
+                htmlParts.push(`
                     <div class="flex justify-between items-center gap-2 p-2 ${rowClass} rounded text-xs">
                         <div class="flex items-center gap-2 min-w-0">
                             <input type="checkbox" class="question-select-checkbox w-4 h-4 accent-purple-700 shrink-0"
@@ -1778,8 +1807,26 @@
                         <button type="button" onclick="deleteQuestion('${String(q.id).replace(/'/g, "\\\\'")}')"
                             class="text-red-500 font-bold px-2 py-1 hover:bg-red-50 rounded shrink-0">Delete</button>
                     </div>
-                `;
+                `);
             });
+
+            if (totalPages > 1) {
+                htmlParts.push(`
+                    <div class="flex items-center justify-between pt-2 text-xs text-slate-600">
+                        <button type="button" onclick="changeQuestionsPage(${currentQuestionsPage - 1})" ${currentQuestionsPage <= 1 ? 'disabled' : ''}
+                            class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded font-semibold disabled:opacity-40 disabled:cursor-not-allowed transition">
+                            <i class="fas fa-chevron-left mr-1"></i> Prev
+                        </button>
+                        <span class="font-semibold">Page ${currentQuestionsPage} of ${totalPages}</span>
+                        <button type="button" onclick="changeQuestionsPage(${currentQuestionsPage + 1})" ${currentQuestionsPage >= totalPages ? 'disabled' : ''}
+                            class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded font-semibold disabled:opacity-40 disabled:cursor-not-allowed transition">
+                            Next <i class="fas fa-chevron-right ml-1"></i>
+                        </button>
+                    </div>
+                `);
+            }
+
+            container.innerHTML = htmlParts.join('');
             updateQuestionSelectionUI();
         }
 
@@ -1992,7 +2039,6 @@
                     return timeDiff !== 0 ? timeDiff : a.index - b.index;
                 });
 
-            container.innerHTML = "";
             if (visibleAttempts.length === 0) {
                 container.innerHTML = `<tr><td colspan="8" class="p-4 text-center text-gray-400">No submissions found for your assigned classes.</td></tr>`;
                 if (paginationContainer) paginationContainer.innerHTML = "";
@@ -2009,7 +2055,7 @@
             const endIdx = Math.min(startIdx + RESULTS_PER_PAGE, totalItems);
             const pageAttempts = visibleAttempts.slice(startIdx, endIdx);
 
-            pageAttempts.forEach(({ attempt: a, index }) => {
+            const htmlParts = pageAttempts.map(({ attempt: a, index }) => {
                 let remarkColor = "text-green-600";
                 if (a.remark === "Needs Improvement") remarkColor = "text-red-600";
                 if (a.remark === "Satisfactory") remarkColor = "text-amber-600";
@@ -2017,7 +2063,7 @@
                 const dateText = String(a.timestamp || '').split(',')[0] || '—';
                 const scoreText = a.score !== 'N/A' ? `${a.score}/${a.total} (${a.percentage}%)` : 'N/A';
 
-                container.innerHTML += `
+                return `
                     <tr class="border-b hover:bg-slate-50 transition">
                         <td class="p-2 border text-center"><input type="checkbox" class="student-submission-checkbox w-4 h-4 accent-purple-700" value="${index}" aria-label="Select submission for ${escapeHTML(a.name || 'student')}" onchange="updateStudentSubmissionSelectionUI()"></td>
                         <td class="p-2 border whitespace-nowrap">${escapeHTML(dateText)}</td>
@@ -2030,6 +2076,7 @@
                     </tr>
                 `;
             });
+            container.innerHTML = htmlParts.join('');
 
             if (paginationContainer) {
                 paginationContainer.innerHTML = `
@@ -2056,16 +2103,20 @@
             if (!container) return;
             const teachers = JSON.parse(localStorage.getItem(DB_KEYS.TEACHERS) || '[]');
             const currentUser = getCurrentUser();
-            container.innerHTML = "";
-            teachers.forEach(t => {
+            if (teachers.length === 0) {
+                container.innerHTML = `<p class="text-xs text-gray-400">No teachers registered yet.</p>`;
+                return;
+            }
+            const htmlParts = teachers.map(t => {
                 const classesStr = t.assignedClasses ? t.assignedClasses.join(', ') : 'All Classes';
-                container.innerHTML += `
+                return `
                     <div class="flex justify-between items-center p-2.5 bg-gray-50 border rounded text-xs">
                         <div><b>${escapeHTML(t.name)}</b> (${escapeHTML(t.username)}) - Assigned Classes: <span class="text-indigo-600 font-bold">${escapeHTML(classesStr)}</span> - <span class="uppercase text-purple-600 font-semibold">${escapeHTML(t.role)}</span></div>
                         ${currentUser && currentUser.role === 'admin' ? `<button onclick="deleteTeacher('${String(t.id).replace(/'/g, "\\\\'")}')" class="text-red-500 font-bold px-2 py-1 hover:bg-red-50 rounded">Remove</button>` : ''}
                     </div>
                 `;
             });
+            container.innerHTML = htmlParts.join('');
         }
 
         function deleteTeacher(teacherId) {
